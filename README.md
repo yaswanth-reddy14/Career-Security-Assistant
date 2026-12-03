@@ -38,15 +38,15 @@ pip install -r requirements.txt
 
 ## Environment Variables
 
-Create a `.env` file in the project root.
+Copy `.env.example` to `.env` in the project root and fill in the settings you use.
 
 ```env
 # App session
-FLASK_SECRET_KEY=change-this-secret-key
+FLASK_SECRET_KEY=
 
 # Optional admin bootstrap
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=admin123
+ADMIN_USERNAME=
+ADMIN_PASSWORD=
 
 # SMTP (required for real OTP/email alerts)
 SMTP_HOST=smtp.gmail.com
@@ -66,7 +66,10 @@ MONGODB_TIMEOUT_MS=15000
 Notes:
 
 - For Gmail, use a 16-character App Password (not your normal Gmail password).
-- If `MONGODB_URI` is blank, the app automatically uses CSV files.
+- If `MONGODB_URI` is blank, local runs use ignored CSV files.
+- To create the first admin, set both admin variables and use a password of at
+  least 12 characters. Run `flask --app app bootstrap-admin`. For an existing
+  admin, update the password through the profile page.
 
 ## Prepare Models
 
@@ -83,6 +86,27 @@ This creates/refreshes:
 - `company_scored.csv`
 - `employee_scored.csv`
 - `risk_thresholds.json`
+
+You can load models from a separate directory by setting `MODEL_DIR` to it.
+The company and employee artifact files load independently during inference.
+
+## Render deployment
+
+Use the supplied Blueprint or a Python web service rooted at the repository
+root. Build with `python -m pip install -r requirements.txt && python fyp.py`.
+The build trains both models from the bundled datasets and keeps runtime workers
+focused on inference. Start with `flask --app app bootstrap-admin &&
+gunicorn --workers 1 --bind "0.0.0.0:$PORT" app:app`. One worker keeps the
+existing in-memory OTP challenges accessible across requests to the instance.
+
+Set `FLASK_SECRET_KEY` and a TLS-enabled `MONGODB_URI` in Render. Set the
+`SMTP_*` variables to enable OTP and alerts. Keep the database name and
+collection settings from the existing installation when upgrading. If
+`/health` returns 503, check MongoDB connectivity and confirm both model
+artifacts exist in the deployed build.
+
+The Flask app serves both pages and assets. Deploy the application as a
+web service rather than a Vercel static site.
 
 ## Run (Flask)
 
@@ -104,10 +128,9 @@ streamlit run dashboard.py
 
 If no admin exists, default admin is auto-created using:
 
-- `ADMIN_USERNAME` (default: `admin`)
-- `ADMIN_PASSWORD` (default: `admin123`)
+- `ADMIN_USERNAME` and `ADMIN_PASSWORD` for optional bootstrap
 
-If model files are missing, the app will show an explicit error telling you to run `python fyp.py`.
+If model files are missing, run `python fyp.py`. The affected prediction returns HTTP 503 while the page stays available.
 
 ## Health/Smoke Check
 

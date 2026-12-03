@@ -12,7 +12,8 @@ import joblib
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
-from flask import Flask, flash, redirect, render_template, request, session, url_for
+from flask import Flask, flash, jsonify, redirect, render_template, request, session, url_for
+from pymongo.errors import PyMongoError
 
 from alerts import send_alert_email, trigger_alert
 from auth import (
@@ -21,19 +22,29 @@ from auth import (
     ensure_default_admin,
     get_active_user_email,
     get_active_user_profile,
+    get_user_storage_mode,
     is_valid_email,
     list_active_emails_by_role,
     update_active_user_email,
     update_active_user_password,
     username_exists,
+    StorageUnavailable,
 )
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "change-this-secret-key")
+hosted = os.getenv("RENDER") == "true"
+if hosted and not os.getenv("FLASK_SECRET_KEY"):
+    raise RuntimeError("Set FLASK_SECRET_KEY in the Render service environment.")
+if hosted and not os.getenv("MONGODB_URI"):
+    raise RuntimeError("Set MONGODB_URI for persistent user storage on Render.")
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_SECURE=hosted, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
-RISK_CONFIG_PATH = Path("risk_thresholds.json")
+ROOT = Path(__file__).resolve().parent
+MODEL_DIR = Path(os.getenv("MODEL_DIR") or ROOT)
+RISK_CONFIG_PATH = MODEL_DIR / "risk_thresholds.json"
 DEFAULT_RISK_BOUNDS = {"low_max": 0.40, "high_min": 0.70}
 BALANCED_THRESHOLD_HIGH_SHARE = 0.45
 BALANCED_LOW_QUANTILE = 0.20
@@ -200,7 +211,7 @@ def load_balanced_risk_bounds(model_key: str) -> tuple[float, float] | None:
     if not score_file or not score_col:
         return None
 
-    score_path = Path(score_file)
+    score_path = MODEL_DIR / score_file
     if not score_path.exists():
         return None
 
@@ -559,27 +570,37 @@ def inject_auth_context():
     }
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
+def load_model(name):
+    return joblib.load(MODEL_DIR / f"{name}_model.pkl")
+
+
 def load_models():
-    company_path = Path("company_model.pkl")
-    employee_path = Path("employee_model.pkl")
-    if not company_path.exists() or not employee_path.exists():
-        missing = []
-        if not company_path.exists():
-            missing.append("company_model.pkl")
-        if not employee_path.exists():
-            missing.append("employee_model.pkl")
-        raise FileNotFoundError(
-            "Missing model file(s): "
-            + ", ".join(missing)
-            + ". Run `python fyp.py` to train/generate model artifacts."
-        )
-    return joblib.load(company_path), joblib.load(employee_path)
+    return load_model("company"), load_model("employee")
 
 
 @lru_cache(maxsize=1)
 def load_data():
-    return pd.read_csv("company-level.csv"), pd.read_csv("Employee-levelData.csv")
+    return pd.read_csv(ROOT / "company-level.csv"), pd.read_csv(ROOT / "Employee-levelData.csv")
+
+
+@app.cli.command("bootstrap-admin")
+def bootstrap_admin_command():
+    ensure_default_admin()
+
+
+@app.get("/health")
+def health():
+    models = {name: (MODEL_DIR / f"{name}_model.pkl").is_file() for name in ("company", "employee")}
+    storage, _ = get_user_storage_mode()
+    ready = all(models.values()) and storage != "unavailable"
+    return jsonify(status="ok" if ready else "unavailable", models=models, storage=storage), 200 if ready else 503
+
+
+@app.errorhandler(StorageUnavailable)
+@app.errorhandler(PyMongoError)
+def storage_unavailable(_error):
+    return "User storage is unavailable. Please try again shortly.", 503
 
 
 @app.route("/")
@@ -589,7 +610,6 @@ def landing():
 
 @app.route("/signin", methods=["GET", "POST"])
 def signin():
-    ensure_default_admin()
     if _is_authenticated():
         return redirect(url_for("dashboard"))
 
@@ -920,7 +940,6 @@ def profile_verify_email_otp():
 @login_required
 @roles_required("Admin", "HR")
 def company_predictor():
-    company_model, _ = load_models()
     company_df, _ = load_data()
 
     dataset_industries = company_df["Industry"].dropna().astype(str).unique().tolist()
@@ -944,6 +963,7 @@ def company_predictor():
 
     if request.method == "POST":
         try:
+            company_model = load_model("company")
             action = str(request.form.get("action", "predict"))
             send_alert_requested = action == "predict_and_alert"
             company_name = form_values["company_name"].strip()
@@ -1057,8 +1077,11 @@ def company_predictor():
                             total=len(recipients),
                             failed=failed,
                         )
-        except Exception as exc:
-            flash(f"Unable to run company prediction: {exc}", "error")
+        except FileNotFoundError:
+            return "The company prediction model is unavailable.", 503
+        except Exception:
+            app.logger.exception("Company prediction failed")
+            flash("Unable to run company prediction.", "error")
 
     return render_template(
         "company_predictor.html",
@@ -1076,7 +1099,6 @@ def company_predictor():
 @login_required
 @roles_required("Admin", "HR", "Employee")
 def employee_predictor():
-    _, employee_model = load_models()
     _, emp_df = load_data()
 
     edu_options = sorted(emp_df["Education"].dropna().astype(str).unique().tolist())
@@ -1103,6 +1125,7 @@ def employee_predictor():
     result = None
     if request.method == "POST":
         try:
+            employee_model = load_model("employee")
             action = str(request.form.get("action", "predict"))
             send_alert_requested = action == "predict_and_alert"
             education = form_values["education"].strip()
@@ -1248,8 +1271,11 @@ def employee_predictor():
                             total=len(recipients),
                             failed=failed,
                         )
-        except Exception as exc:
-            flash(f"Unable to run employee prediction: {exc}", "error")
+        except FileNotFoundError:
+            return "The employee prediction model is unavailable.", 503
+        except Exception:
+            app.logger.exception("Employee prediction failed")
+            flash("Unable to run employee prediction.", "error")
 
     return render_template(
         "employee_predictor.html",
@@ -1265,4 +1291,4 @@ def employee_predictor():
 
 if __name__ == "__main__":
     ensure_default_admin()
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")))

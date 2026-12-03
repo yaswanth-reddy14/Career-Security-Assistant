@@ -10,18 +10,15 @@ from pathlib import Path
 import pandas as pd
 
 from dotenv import load_dotenv
-load_dotenv(override=True)
+from auth import StorageUnavailable, mongo_collection_with_status
+
+load_dotenv(override=False)
 
 
 try:
-    from pymongo import DESCENDING, MongoClient
+    from pymongo import DESCENDING
 except ImportError:  # Optional dependency for MongoDB mode.
-    MongoClient = None
     DESCENDING = -1
-try:
-    import certifi
-except ImportError:
-    certifi = None
 
 ALERT_LOG_PATH = Path("alerts_log.csv")
 
@@ -45,34 +42,14 @@ def _empty_alert_df() -> pd.DataFrame:
 
 
 def _mongo_collection_with_status():
-    uri = os.getenv("MONGODB_URI", "").strip()
-    if not uri:
-        return None, "MONGODB_URI not set; using CSV storage"
-    if MongoClient is None:
-        return None, "pymongo not installed; using CSV storage"
-
-    try:
-        db_name = os.getenv("MONGODB_DB", "career_security")
-        coll_name = os.getenv("MONGODB_ALERTS_COLLECTION", "alerts")
-        mongo_kwargs = {
-            "serverSelectionTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "connectTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "socketTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "retryWrites": True,
-            "tls": True,
-        }
-        if certifi is not None:
-            mongo_kwargs["tlsCAFile"] = certifi.where()
-
-        client = MongoClient(uri, **mongo_kwargs)
-        client.admin.command("ping")
-        return client[db_name][coll_name], "MongoDB storage active"
-    except Exception as exc:
-        return None, f"Mongo unavailable ({exc}); using CSV storage"
+    return mongo_collection_with_status(os.getenv("MONGODB_ALERTS_COLLECTION", "alerts"))
 
 
 def get_storage_mode() -> tuple[str, str]:
-    collection, msg = _mongo_collection_with_status()
+    try:
+        collection, msg = _mongo_collection_with_status()
+    except StorageUnavailable:
+        return "unavailable", "MongoDB alert storage is unavailable."
     return ("mongodb", msg) if collection is not None else ("csv", msg)
 
 

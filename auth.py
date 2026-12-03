@@ -3,14 +3,16 @@
 import hashlib
 import hmac
 import os
-import secrets
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
 
 from dotenv import load_dotenv
-load_dotenv(override=True)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+load_dotenv(override=False)
 
 try:
     from pymongo import MongoClient
@@ -24,14 +26,13 @@ except ImportError:
 USERS_CSV_PATH = Path("users.csv")
 
 
-def _hash_password(password: str, salt_hex: str | None = None) -> str:
-    if salt_hex is None:
-        salt_hex = secrets.token_hex(16)
-    digest = hashlib.sha256((salt_hex + password).encode("utf-8")).hexdigest()
-    return f"{salt_hex}${digest}"
+def _hash_password(password: str) -> str:
+    return generate_password_hash(password)
 
 
 def _verify_password(password: str, stored_hash: str) -> bool:
+    if stored_hash.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored_hash, password)
     if "$" not in stored_hash:
         return False
     salt_hex, known_digest = stored_hash.split("$", 1)
@@ -39,35 +40,50 @@ def _verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, known_digest)
 
 
-def _mongo_collection_with_status():
+class StorageUnavailable(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=4)
+def _mongo_client(uri: str, timeout: int):
+    options = {
+        "serverSelectionTimeoutMS": timeout,
+        "connectTimeoutMS": timeout,
+        "socketTimeoutMS": timeout,
+        "retryWrites": True,
+        "tls": True,
+    }
+    if certifi is not None:
+        options["tlsCAFile"] = certifi.where()
+    return MongoClient(uri, **options)
+
+
+def mongo_collection_with_status(collection_name=None):
     uri = os.getenv("MONGODB_URI", "").strip()
     if not uri:
         return None, "MONGODB_URI not set; using CSV user store"
     if MongoClient is None:
-        return None, "pymongo not installed; using CSV user store"
+        raise StorageUnavailable("MongoDB user storage is unavailable.")
 
     try:
         db_name = os.getenv("MONGODB_DB", "career_security")
-        coll_name = os.getenv("MONGODB_USERS_COLLECTION", "users")
-        mongo_kwargs = {
-            "serverSelectionTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "connectTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "socketTimeoutMS": int(os.getenv("MONGODB_TIMEOUT_MS", "8000")),
-            "retryWrites": True,
-            "tls": True,
-        }
-        if certifi is not None:
-            mongo_kwargs["tlsCAFile"] = certifi.where()
-
-        client = MongoClient(uri, **mongo_kwargs)
+        coll_name = collection_name or os.getenv("MONGODB_USERS_COLLECTION", "users")
+        client = _mongo_client(uri, int(os.getenv("MONGODB_TIMEOUT_MS", "4000")))
         client.admin.command("ping")
-        return client[db_name][coll_name], "MongoDB user store active"
+        return client[db_name][coll_name], "MongoDB storage active"
     except Exception as exc:
-        return None, f"Mongo unavailable ({exc}); using CSV user store"
+        raise StorageUnavailable("MongoDB user storage is unavailable.") from exc
+
+
+def _mongo_collection_with_status():
+    return mongo_collection_with_status()
 
 
 def get_user_storage_mode() -> tuple[str, str]:
-    collection, msg = _mongo_collection_with_status()
+    try:
+        collection, msg = _mongo_collection_with_status()
+    except StorageUnavailable:
+        return "unavailable", "MongoDB user storage is unavailable."
     return ("mongodb", msg) if collection is not None else ("csv", msg)
 
 
@@ -205,8 +221,14 @@ def authenticate_user(username: str, password: str, role: str | None = None) -> 
             return False, "User not found", None
         if role and str(user.get("role", "")) != role:
             return False, "Role mismatch", None
-        if not _verify_password(password, str(user.get("password_hash", ""))):
+        stored_hash = str(user.get("password_hash", ""))
+        if not _verify_password(password, stored_hash):
             return False, "Invalid password", None
+        if not stored_hash.startswith(("scrypt:", "pbkdf2:")):
+            collection.update_one(
+                {"username_lower": username_lower, "password_hash": stored_hash},
+                {"$set": {"password_hash": _hash_password(password)}},
+            )
         return True, "Authenticated", user
 
     df = _load_users_csv()
@@ -217,26 +239,27 @@ def authenticate_user(username: str, password: str, role: str | None = None) -> 
     user = rec.iloc[0].to_dict()
     if role and str(user.get("role", "")) != role:
         return False, "Role mismatch", None
-    if not _verify_password(password, str(user.get("password_hash", ""))):
+    stored_hash = str(user.get("password_hash", ""))
+    if not _verify_password(password, stored_hash):
         return False, "Invalid password", None
+    if not stored_hash.startswith(("scrypt:", "pbkdf2:")):
+        df.at[rec.index[0], "password_hash"] = _hash_password(password)
+        _save_users_csv(df)
     return True, "Authenticated", user
 
 
 def ensure_default_admin() -> None:
-    admin_user = os.getenv("ADMIN_USERNAME", "admin").strip()
-    admin_pass = os.getenv("ADMIN_PASSWORD", "admin123")
-    ok, _, user = authenticate_user(admin_user, admin_pass, role="Admin")
-    if ok and user:
+    admin_user = os.getenv("ADMIN_USERNAME", "").strip()
+    admin_pass = os.getenv("ADMIN_PASSWORD", "")
+    if not admin_user and not admin_pass:
         return
-
-    # If username exists with different password, keep existing user.
-    exists, msg, _ = authenticate_user(admin_user, admin_pass, role=None)
-    if exists:
+    if len(admin_user) < 3 or len(admin_pass) < 12:
+        raise ValueError("Set ADMIN_USERNAME and an ADMIN_PASSWORD of at least 12 characters.")
+    if username_exists(admin_user):
         return
-    if msg == "Invalid password":
-        return
-
-    create_user(admin_user, admin_pass, "Admin", email="")
+    created, message = create_user(admin_user, admin_pass, "Admin", email="")
+    if not created:
+        raise RuntimeError(message)
 
 
 def _normalize_email(value: object) -> str:

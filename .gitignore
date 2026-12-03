@@ -1,6 +1,10 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
+.venv/
+users.csv
 .vscode/
 alerts_log.csv
 *.log

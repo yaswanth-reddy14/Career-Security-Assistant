@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 USERS_PATH = Path("users.csv")
 ALERTS_PATH = Path("alerts_log.csv")
@@ -32,6 +34,8 @@ def main() -> int:
     # Keep smoke test isolated from external DB side effects.
     os.environ["MONGODB_URI"] = ""
     os.environ["MONGODB_TIMEOUT_MS"] = "1000"
+    os.environ["ADMIN_USERNAME"] = f"smoke_admin_{secrets.token_hex(4)}"
+    os.environ["ADMIN_PASSWORD"] = secrets.token_urlsafe(24)
     socket.setdefaulttimeout(12)
 
     # Import after env override so auth/alerts use local CSV mode.
@@ -49,8 +53,8 @@ def main() -> int:
 
     try:
         auth.ensure_default_admin()
-        admin_user = os.getenv("ADMIN_USERNAME", "admin").strip()
-        admin_pass = os.getenv("ADMIN_PASSWORD", "admin123")
+        admin_user = os.environ["ADMIN_USERNAME"]
+        admin_pass = os.environ["ADMIN_PASSWORD"]
 
         client_admin = app_module.app.test_client()
 
@@ -204,30 +208,36 @@ def main() -> int:
         )
         app_module._send_profile_email_otp_email = original_profile_sender
 
-        # Real SMTP email check (no mocking here)
-        smtp_recipient = os.getenv("SMTP_SENDER", "").strip() or "smoke@example.com"
-        ok, msg = alerts.send_alert_email(
-            subject="Smoke Test Email",
-            body="Smoke test for email pipeline.",
-            recipient=smtp_recipient,
-        )
-        record(results, "SMTP real email send", ok, msg)
+        smtp_recipient = "smoke@example.test"
+        fake_smtp = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_PORT": "587",
+            "SMTP_USERNAME": "smoke",
+            "SMTP_PASSWORD": "disposable",
+            "SMTP_SENDER": smtp_recipient,
+        }
+        with patch.dict(os.environ, fake_smtp), patch.object(alerts.smtplib, "SMTP") as smtp:
+            ok, msg = alerts.send_alert_email(
+                subject="Smoke Test Email",
+                body="Smoke test for email pipeline.",
+                recipient=smtp_recipient,
+            )
+            record(results, "SMTP transport call (mocked)", ok and smtp.called, msg)
 
-        # Alert trigger + log append check
-        ok2, msg2 = alerts.trigger_alert(
-            alert_type="SMOKE",
-            subject="Smoke Alert Trigger",
-            body="Smoke alert body",
-            recipient=smtp_recipient,
-            risk_score=0.91,
-            threshold=0.80,
-            report_text="Smoke test report",
-            report_filename="smoke_report.txt",
-            cooldown_minutes=0,
-        )
+            ok2, msg2 = alerts.trigger_alert(
+                alert_type="SMOKE",
+                subject="Smoke Alert Trigger",
+                body="Smoke alert body",
+                recipient=smtp_recipient,
+                risk_score=0.91,
+                threshold=0.80,
+                report_text="Smoke test report",
+                report_filename="smoke_report.txt",
+                cooldown_minutes=0,
+            )
         log_df = alerts.load_alert_log()
         log_ok = not log_df.empty and (log_df["alert_type"].astype(str) == "SMOKE").any()
-        record(results, "Alert trigger writes log", log_ok, f"trigger_ok={ok2}; msg={msg2}")
+        record(results, "Alert trigger writes log", ok2 and log_ok, f"trigger_ok={ok2}; msg={msg2}")
 
         # Print summary
         print("SMOKE TEST SUMMARY")
